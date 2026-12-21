@@ -23,12 +23,13 @@ from kiro_crew.dashboard.chat_utils import SPEC_HOOKS_NOTICE_KIND
 _REGEX = "^(read_file|disclose_context)$"
 
 
-def _scan(spec: dict) -> list:
-    # Imported per test, so a tree without the module fails these tests rather
-    # than stopping the whole file at collection.
-    from kiro_crew.agent_sdk.spec_hooks_matchers import _invalid_matchers
+def _found(spec: dict, events: frozenset[str] | None = None):
+    """What the conversion of *spec* dropped for its matcher, as the notice reads it."""
+    return spec_hooks._convert_with_drops("agent-x", spec).matcher_drops.result(events)
 
-    found = _invalid_matchers(spec)
+
+def _scan(spec: dict) -> list:
+    found = _found(spec)
     assert found.total == len(found.hooks)  # every spec here names fewer than the cap
     return found.hooks
 
@@ -85,15 +86,13 @@ def test_the_document_form_names_only_the_hooks_dropped_for_their_matcher() -> N
 
 def test_an_observer_backend_names_only_the_events_it_runs() -> None:
     """A preToolUse hook does not run there whatever its matcher, so it is not named."""
-    from kiro_crew.agent_sdk.spec_hooks_matchers import _invalid_matchers
-
     events = spec_hooks.OBSERVER_HOOK_EVENTS
-    assert _invalid_matchers(_object_spec(), events) == ([("postToolUse", '["fs_read"]')], 1, False)
+    assert _found(_object_spec(), events) == ([("postToolUse", '["fs_read"]')], 1, False)
     action = {"type": "command", "command": "x.sh"}
     docs = _document_spec()["hooks"] + [
         {"trigger": "postToolUse", "matcher": "^p$", "action": action}
     ]
-    assert _invalid_matchers({"hooks": docs}, events) == ([("postToolUse", "^p$")], 1, False)
+    assert _found({"hooks": docs}, events) == ([("postToolUse", "^p$")], 1, False)
 
 
 @pytest.mark.parametrize("spec", [_object_spec(), _document_spec()], ids=["object", "documents"])
@@ -144,20 +143,65 @@ def test_a_hook_document_past_the_cap_is_not_blamed_on_its_matcher() -> None:
     assert _scan({"hooks": docs}) == [("preToolUse", "^before$")]
 
 
-def test_the_scan_writes_no_warning_or_audit_row(monkeypatch, caplog) -> None:
+def test_the_notice_read_writes_no_warning_or_audit_row(monkeypatch, caplog) -> None:
     """The load already warned and audited; the notice's read must not do it again."""
     from kiro_crew import agent
+    from kiro_crew.agent_sdk.spec_hooks_matchers import invalid_matcher_spec_hooks
 
+    specs = (_object_spec(), _document_spec())
+    for spec in specs:
+        spec_hooks.spec_script_hooks("agent-x", spec)  # the load
     audited: list[tuple] = []
-    monkeypatch.setattr(agent, "_sel_hook_rejected", lambda *a: audited.append(a))
+    monkeypatch.setattr(agent, "_sel_hook_rejected", lambda *a, **kw: audited.append(a))
+    caplog.clear()
     with caplog.at_level(logging.DEBUG):
-        _scan(_object_spec())
-        _scan(_document_spec())
+        for spec in specs:
+            monkeypatch.setattr(spec_hooks, "_agent_spec", lambda *_a, spec=spec, **_kw: spec)
+            assert invalid_matcher_spec_hooks("agent-x").total
     assert audited == []
     crew_warnings = [
         r for r in caplog.records if r.name.startswith("kiro_crew") and r.levelno >= logging.WARNING
     ]
     assert crew_warnings == []
+
+
+def _cap_spec(bad_first: bool) -> dict:
+    """One bad ``preToolUse`` matcher and as many running ``agentSpawn`` hooks as the cap
+    holds, under the same keys in either order: the conversion's cache key sorts keys."""
+    running = [{"command": f"s{i}.sh"} for i in range(spec_hooks._MAX_SPEC_HOOKS)]
+    bad = [{"matcher": _REGEX, "command": "b.sh"}]
+    pairs = [("preToolUse", bad), ("agentSpawn", running)]
+    return {"hooks": dict(pairs if bad_first else reversed(pairs))}
+
+
+@pytest.mark.parametrize("converted_first", [True, False], ids=["bad-first", "bad-last"])
+def test_the_notice_names_what_the_cached_conversion_dropped_at_the_cap(
+    monkeypatch, converted_first: bool
+) -> None:
+    """Reordered keys reuse the cached conversion, and the notice follows that conversion.
+
+    With the bad matcher first, the conversion drops it and runs all 64 others; with it
+    last, the cap leaves it unread. A later chat whose spec has the other key order hits
+    the same cache entry, so the notice must say what the cached conversion did, not
+    what a fresh walk of its own order would.
+    """
+    from kiro_crew.agent_sdk.spec_hooks_matchers import invalid_matcher_spec_hooks
+
+    spec_hooks.spec_script_hooks("agent-x", _cap_spec(converted_first))
+    monkeypatch.setattr(
+        spec_hooks, "_agent_spec", lambda *_a, **_kw: _cap_spec(not converted_first)
+    )
+    found = invalid_matcher_spec_hooks("agent-x")
+    assert found.hooks == ([("preToolUse", _REGEX)] if converted_first else [])
+    assert found.total == len(found.hooks)
+
+
+@pytest.mark.parametrize("bad_first", [True, False], ids=["bad-first", "bad-last"])
+def test_the_cached_conversion_returns_its_drops_on_a_hit(bad_first: bool) -> None:
+    first = spec_hooks._convert_with_drops("agent-x", _cap_spec(bad_first))
+    again = spec_hooks._convert_with_drops("agent-x", _cap_spec(not bad_first))
+    assert again is first
+    assert again.matcher_drops.result().total == (1 if bad_first else 0)
 
 
 def test_a_spec_without_a_bad_matcher_names_nothing() -> None:
@@ -214,6 +258,33 @@ def test_a_lifecycle_hook_is_told_to_drop_its_matcher_not_to_split(monkeypatch) 
     assert "remove its matcher instead" in text
 
 
+def test_a_matcher_cut_for_display_is_marked(monkeypatch) -> None:
+    """A valid 64-character prefix must not read as the whole matcher."""
+    matcher = "a" * 64 + "!suffix"
+    spec = {"hooks": {"preToolUse": [{"matcher": matcher, "command": "a.sh"}]}}
+    (row,) = _rows(monkeypatch, spec)
+    assert f"preToolUse matcher {'a' * 64}…)" in row["content"]
+    assert f"{'a' * 64}!" not in row["content"]
+
+
+def test_a_matcher_that_fits_is_not_marked(monkeypatch) -> None:
+    spec = {"hooks": {"preToolUse": [{"matcher": "^" + "a" * 62 + "$", "command": "a.sh"}]}}
+    (row,) = _rows(monkeypatch, spec)
+    assert f"matcher ^{'a' * 62}$)" in row["content"]
+    assert "…" not in row["content"]
+
+
+def test_an_event_cut_for_display_is_marked(monkeypatch) -> None:
+    action = {"type": "command", "command": "x.sh"}
+    spec = {"hooks": [{"trigger": "preToolUse", "matcher": "^a$", "action": action}]}
+    from kiro_crew.agent_sdk.spec_hooks_matchers import InvalidMatcherHook, InvalidMatchers
+
+    found = InvalidMatchers([InvalidMatcherHook("e" * 70, "^a$")], 1)
+    assert f"{'e' * 64}… matcher ^a$" in chat_runner._invalid_matcher_hooks_notice("agent-x", found)
+    (row,) = _rows(monkeypatch, spec)
+    assert "preToolUse matcher ^a$" in row["content"]
+
+
 def test_the_notice_shows_once_per_chat(monkeypatch) -> None:
     slot = SimpleNamespace(_session_notice_marks=[])
     assert len(_rows(monkeypatch, _document_spec(), slot)) == 1
@@ -263,15 +334,11 @@ def test_the_notice_counts_hooks_past_the_shown_few(monkeypatch) -> None:
 
 
 def test_the_scan_keeps_a_bounded_list_and_counts_the_rest(monkeypatch) -> None:
-    from kiro_crew.agent_sdk.spec_hooks_matchers import (
-        _FIELD_MAX,
-        _NAMED_MAX,
-        _invalid_matchers,
-    )
+    from kiro_crew.agent_sdk.spec_hooks_matchers import _FIELD_MAX, _NAMED_MAX
 
     entries = [{"matcher": "^" + "x" * 5000 + "$", "command": "a.sh"}] * (_NAMED_MAX + 12)
     spec = {"hooks": {"preToolUse": entries}}
-    found = _invalid_matchers(spec)
+    found = _found(spec)
     assert found.total == _NAMED_MAX + 12
     assert len(found.hooks) == _NAMED_MAX
     assert {len(hook.matcher) for hook in found.hooks} == {_FIELD_MAX}
