@@ -887,16 +887,22 @@ async def _surface_overlong_hook_commands(
             )
 
 
+def _shown_preview(text: str) -> str:
+    """*text* redacted whole, then cut to 64 characters with a ``…`` where it was cut,
+    so a cut cannot hide the part of a matcher that makes it unreadable."""
+    text = _redact_display_text(text)
+    return f"{text[:64]}…" if len(text) > 64 else text
+
+
 def _invalid_matcher_hooks_notice(agent: str, found: InvalidMatchers) -> str:
     """The session-start notice for spec hooks dropped because Crew cannot read their matcher."""
     # circular import: agent imports hooks, which spec_hooks imports at load time.
     from kiro_crew.agent import _MAX_MATCHER_LEN
 
-    shown = []
-    for hook in found.hooks[:_OVERLONG_NOTICE_ENTRIES]:
-        # Redact each whole value before the cut, as the too-long notice does.
-        event = _redact_display_text(hook.event)[:64]
-        shown.append(f"{event} matcher {_redact_display_text(hook.matcher)[:64]}")
+    shown = [
+        f"{_shown_preview(hook.event)} matcher {_shown_preview(hook.matcher)}"
+        for hook in found.hooks[:_OVERLONG_NOTICE_ENTRIES]
+    ]
     text = "; ".join(shown)
     more = found.total - len(shown)
     if more > 0:

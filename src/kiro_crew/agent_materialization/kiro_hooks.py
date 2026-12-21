@@ -512,12 +512,15 @@ def _hook_document_from_document(
     index: int,
     matcher_ok: Callable[[object], bool] = _hook_matcher_ok,
     tool_matcher_ok: Callable[[object], bool] | None = None,
+    matcher_dropped: Callable[[object, dict], None] | None = None,
 ) -> dict | None:
     """Validate one KAS hook document, returning the normalized copy or None.
 
     *matcher_ok* is the matcher rule: the object form's by default, which is what
     kiro-cli's materialized spec receives. *tool_matcher_ok*, when given, also admits a
-    matcher on a PreToolUse/PostToolUse document only.
+    matcher on a PreToolUse/PostToolUse document only. *matcher_dropped*, when given,
+    is called with the trigger as written and the normalized document, matcher
+    included, when the matcher is the only reason the document is dropped.
     """
     if not isinstance(entry, dict):
         _document_warning("kiro_hooks[%d]: hook document is not an object, skipping", index)
@@ -570,19 +573,6 @@ def _hook_document_from_document(
         _document_warning("kiro_hooks[%d]: name is empty, skipping", index)
         _document_rejected("name", "", "name is empty", entry)
         return None
-    if "matcher" in entry and not (
-        matcher_ok(entry["matcher"])
-        or (
-            tool_matcher_ok is not None
-            and trigger in ("PreToolUse", "PostToolUse")
-            and tool_matcher_ok(entry["matcher"])
-        )
-    ):
-        _document_warning(
-            "kiro_hooks[%d]: matcher contains disallowed characters or is too long, skipping", index
-        )
-        _document_rejected("matcher", str(entry.get("matcher")), "invalid matcher", entry)
-        return None
     doc: dict = {
         "name": name if isinstance(name, str) else f"{trigger}-{index}",
         "trigger": trigger,
@@ -595,6 +585,21 @@ def _hook_document_from_document(
             doc[field] = entry[field]
     if "timeout" in entry:
         doc["timeout"] = entry["timeout"]
+    if "matcher" in entry and not (
+        matcher_ok(entry["matcher"])
+        or (
+            tool_matcher_ok is not None
+            and trigger in ("PreToolUse", "PostToolUse")
+            and tool_matcher_ok(entry["matcher"])
+        )
+    ):
+        _document_warning(
+            "kiro_hooks[%d]: matcher contains disallowed characters or is too long, skipping", index
+        )
+        _document_rejected("matcher", str(entry.get("matcher")), "invalid matcher", entry)
+        if matcher_dropped is not None:
+            matcher_dropped(trigger_raw, doc)
+        return None
     return doc
 
 
@@ -602,8 +607,14 @@ def _hook_documents_from_array_form(
     hooks: list,
     matcher_ok: Callable[[object], bool] = _hook_matcher_ok,
     tool_matcher_ok: Callable[[object], bool] | None = None,
+    matcher_dropped: Callable[[tuple[int, object, dict]], None] | None = None,
 ) -> list[dict]:
-    """Normalize a KAS array of hook documents to the document list."""
+    """Normalize a KAS array of hook documents to the document list.
+
+    *matcher_dropped*, when given, is called for each document only its matcher
+    drops, with a tuple of the number of documents kept before it, the trigger as
+    written and the document (:func:`_hook_document_from_document`).
+    """
     if len(hooks) > _MAX_SPEC_HOOK_DOCUMENTS:
         _document_warning(
             "kiro_hooks: %d documents exceeds the limit of %d, ignoring the remainder",
@@ -614,7 +625,15 @@ def _hook_documents_from_array_form(
     docs: list[dict] = []
     for index, entry in enumerate(hooks[:_MAX_SPEC_HOOK_DOCUMENTS]):
         doc = _hook_document_from_document(
-            entry, index=index, matcher_ok=matcher_ok, tool_matcher_ok=tool_matcher_ok
+            entry,
+            index=index,
+            matcher_ok=matcher_ok,
+            tool_matcher_ok=tool_matcher_ok,
+            matcher_dropped=(
+                None
+                if matcher_dropped is None
+                else lambda trigger, dropped: matcher_dropped((len(docs), trigger, dropped))
+            ),
         )
         if doc is not None:
             docs.append(doc)
@@ -626,6 +645,7 @@ def normalize_spec_hooks(
     *,
     matcher_ok: Callable[[object], bool] = _hook_matcher_ok,
     tool_matcher_ok: Callable[[object], bool] | None = None,
+    matcher_dropped: Callable[[tuple[int, object, dict]], None] | None = None,
 ) -> list[dict]:
     """Normalize a KAS array of hook documents to the internal document list.
 
@@ -634,6 +654,8 @@ def normalize_spec_hooks(
     rule (``agent_sdk.spec_hooks._matcher_ok``), since it fires the hooks itself, and
     for a standalone hook file *tool_matcher_ok* too
     (``agent_sdk.hook_file_conversion._regex_matcher_ok``), consulted on a tool trigger only.
+    *matcher_dropped* hears of each document the matcher alone drops
+    (:func:`_hook_documents_from_array_form`).
 
     A rejected element is warned about and SEL-audited rather than raising, which
     is how a spec's ``hooks`` has always treated bad input.
@@ -647,7 +669,7 @@ def normalize_spec_hooks(
     straight to that merge instead.
     """
     if isinstance(value, list):
-        return _hook_documents_from_array_form(value, matcher_ok, tool_matcher_ok)
+        return _hook_documents_from_array_form(value, matcher_ok, tool_matcher_ok, matcher_dropped)
     _document_warning("kiro_hooks is not an array of hook documents, ignoring")
     _document_rejected("hooks", str(value), "hooks is not an array of hook documents")
     return []

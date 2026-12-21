@@ -94,6 +94,13 @@ from kiro_crew.agent_sdk.kas_project_hooks import (  # noqa: F401,E402 - re-expo
 # Re-exported for the modules that import these from spec_hooks; they live in
 # siblings only to keep this module under its line cap. spec_hooks_reproject imports
 # this module's seams lazily, so the two load in either order.
+from kiro_crew.agent_sdk.spec_hooks_matchers import MatcherDrops
+from kiro_crew.agent_sdk.spec_hooks_overlong import (  # noqa: E402,F401
+    OverlongHookCommand,
+    _overlong_commands,
+    _overlong_reason,
+    overlong_spec_hook_commands,
+)
 from kiro_crew.agent_sdk.spec_hooks_post_tool import (  # noqa: E402,F401
     _UNMET_POST_TOOL_KEY_PREFIX,
     PostToolIdentity,
@@ -213,9 +220,10 @@ _SPEC_MATCHER_RE = re.compile(r"[A-Za-z0-9_.*?\-]+|@[A-Za-z0-9_.\-]+(?:/[A-Za-z0
 #: (:func:`kiro_crew.agent_sdk.backend_mcp_ability.concern_id` of ``Concern.HOOKS``).
 _HOOKS_CONCERN = "hooks"
 
-#: Per spec content: the hooks that run, and how many ``confirm: true`` documents
-#: were skipped (the session-start notice names the count).
-_cache: dict[tuple[str, str], tuple[tuple[ScriptHook, ...], int]] = {}
+#: Per spec content: the hooks that run, how many ``confirm: true`` documents
+#: were skipped (the session-start notice names the count), and the hooks dropped for
+#: their matcher (the notice names those).
+_cache: dict[tuple[str, str], _Converted] = {}
 
 #: The origin tag a user standalone-hook-file hook carries, distinct from a spec
 #: hook's ``project`` / ``user`` origin, so a reader can tell a ``~/.kiro/hooks``
@@ -483,132 +491,6 @@ def _reject(
         _sel_hook_rejected(str(event), "", audited, field=field, value=str(value))
 
 
-class OverlongHookCommand(NamedTuple):
-    """A spec hook that does not run because its command is over a length limit.
-
-    ``event`` is the event or trigger as the spec spells it, ``matcher`` its
-    matcher ("" when none), ``length`` the command's length in characters and
-    ``limit`` the bound it passed: :data:`_MAX_COMMAND_LEN` for the object form,
-    the document validator's payload cap for a hook document. ``windows`` marks
-    an object-form hook kept on Windows that is longer than cmd.exe runs
-    (:func:`_windows_command_limit`, both counted in UTF-16 units): it stays in
-    the conversion, so what reads that sees it as before, but it never starts.
-    """
-
-    event: str
-    matcher: str
-    length: int
-    limit: int
-    windows: bool = False
-
-
-def _overlong_reason(matcher: object, length: int, limit: int) -> str:
-    """The log reason for a command over the limit, naming the fix."""
-    shown = _diagnostic(matcher) if isinstance(matcher, str) and matcher else "none"
-    return (
-        f"command is {length:,} characters (matcher {shown}), over the "
-        f"{limit:,}-character limit; put the logic in a script file "
-        "and call that script from the hook"
-    )
-
-
-def _overlong_commands(spec: dict[str, Any]) -> list[OverlongHookCommand]:
-    """The spec's hooks that do not run only because their command is too long.
-
-    Reads either shape (see the module docstring). An entry with an unknown event
-    or trigger is left out, since it is dropped for that reason first.
-    """
-    # circular import: agent imports hooks, which this module imports at load time.
-    from kiro_crew.agent import (
-        _KAS_TRIGGER_CANONICAL,
-        _MAX_HOOK_PAYLOAD_LEN,
-        _MAX_SPEC_HOOK_DOCUMENTS,
-        _event_for_hook_trigger,
-    )
-
-    value = spec.get("hooks")
-    found: list[OverlongHookCommand] = []
-    windows_limit = _windows_command_limit()
-    if isinstance(value, dict):
-        for key, entries in value.items():
-            event = _OBJECT_EVENT_TO_HOOK_EVENT.get(key) if isinstance(key, str) else None
-            if event is None or not isinstance(entries, list):
-                continue
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                command = entry.get("command")
-                if not isinstance(command, str):
-                    continue
-                matcher = entry.get("matcher") if event in _TOOL_EVENTS else None
-                shown = matcher if isinstance(matcher, str) else ""
-                if len(command) > _MAX_COMMAND_LEN:
-                    found.append(OverlongHookCommand(key, shown, len(command), _MAX_COMMAND_LEN))
-                elif (
-                    windows_limit is not None
-                    and command.strip()
-                    and (matcher is None or _matcher_ok(matcher))
-                    and _utf16_units(command) > windows_limit
-                ):
-                    # Only a hook :func:`_hook` keeps, so one it drops keeps its own reason.
-                    found.append(
-                        OverlongHookCommand(
-                            key, shown, _utf16_units(command), windows_limit, windows=True
-                        )
-                    )
-    elif isinstance(value, list):
-        # The normalizer's own document slice and trigger aliases, so a hook it
-        # would drop for another reason is not blamed on its length.
-        for doc in value[:_MAX_SPEC_HOOK_DOCUMENTS]:
-            if not isinstance(doc, dict):
-                continue
-            trigger = doc.get("trigger")
-            canonical = (
-                _KAS_TRIGGER_CANONICAL.get(trigger.lower()) if isinstance(trigger, str) else None
-            )
-            action = doc.get("action")
-            if (
-                not isinstance(action, dict)
-                or action.get("type") != "command"
-                or not _event_for_hook_trigger(canonical)
-            ):
-                continue
-            command = action.get("command")
-            # The normalizer drops a document over its payload cap before
-            # :func:`_hook` sees it, so the document's own cap is the limit here.
-            if isinstance(command, str) and len(command) > _MAX_HOOK_PAYLOAD_LEN:
-                matcher = doc.get("matcher")
-                found.append(
-                    OverlongHookCommand(
-                        str(trigger),
-                        matcher if isinstance(matcher, str) else "",
-                        len(command),
-                        _MAX_HOOK_PAYLOAD_LEN,
-                    )
-                )
-    return found
-
-
-def overlong_spec_hook_commands(
-    agent_id: str,
-    project_dir: str | None = None,
-    *,
-    session_key: str = "",
-    kas_checkout: str | None = None,
-    kas_folder: str | None = None,
-) -> list[OverlongHookCommand]:
-    """The active spec's hooks that do not run because their command is too long.
-
-    For the session-start notice. Reads the spec :func:`crew_fired_spec_hooks`
-    reads, *kas_checkout* and *kas_folder* included (:func:`_agent_spec`); raises
-    when it cannot be read.
-    """
-    spec = _agent_spec(
-        agent_id, project_dir, session_key, kas_checkout=kas_checkout, kas_folder=kas_folder
-    )
-    return _overlong_commands(spec)
-
-
 def _hook(
     agent_id: str,
     event: str,
@@ -618,6 +500,7 @@ def _hook(
     max_output_size: int = 0,
     *,
     hook_file: bool = False,
+    matcher_dropped: Callable[[object, str], None] | None = None,
 ) -> ScriptHook | None:
     command = entry.get("command")
     if isinstance(command, str) and len(command) > _MAX_COMMAND_LEN:
@@ -640,6 +523,8 @@ def _hook(
         # Dropped whole, as the materialized spec's merge drops it: running the
         # hook with no matcher would widen it to every tool.
         _reject(agent_id, event, command, "invalid matcher")
+        if matcher_dropped is not None:
+            matcher_dropped(matcher, event)
         return None
     if (
         event in _TOOL_EVENTS
@@ -683,7 +568,9 @@ def _output_limit(value: object) -> int:
     return 0
 
 
-def _from_object_form(agent_id: str, hooks: dict, past_cap: list[str]) -> list[ScriptHook]:
+def _from_object_form(
+    agent_id: str, hooks: dict, past_cap: list[str], matcher_drops: MatcherDrops
+) -> list[ScriptHook]:
     out: list[ScriptHook] = []
     for key, entries in hooks.items():
         event = _OBJECT_EVENT_TO_HOOK_EVENT.get(key) if isinstance(key, str) else None
@@ -704,7 +591,13 @@ def _from_object_form(agent_id: str, hooks: dict, past_cap: list[str]) -> list[S
                 else _normalize_hook_timeout(None)
             )
             hook = _hook(
-                agent_id, event, index, entry, timeout, _output_limit(entry.get("max_output_size"))
+                agent_id,
+                event,
+                index,
+                entry,
+                timeout,
+                _output_limit(entry.get("max_output_size")),
+                matcher_dropped=functools.partial(matcher_drops.add, key),
             )
             if hook is None:
                 continue
@@ -751,6 +644,7 @@ def _from_documents(
     past_cap: list[str] | None = None,
     *,
     hook_file: bool = False,
+    matcher_drops: MatcherDrops | None = None,
 ) -> list[ScriptHook]:
     # circular import: agent imports hooks, which this module imports at load time.
     from kiro_crew.agent import _event_for_hook_trigger, normalize_spec_hooks
@@ -766,6 +660,7 @@ def _from_documents(
     out: list[ScriptHook] = []
     index = -1
     unfired = ("PreCompact", "PostCompact", "SubagentStop")
+    dropped: list[tuple[int, object, dict]] = []
     if hook_file:
         # Regex tool matchers load too, numbered and named after every other document.
         docs, named = numbered_documents(
@@ -773,10 +668,12 @@ def _from_documents(
             unfired,
         )
     else:
-        docs = normalize_spec_hooks(hooks, matcher_ok=_matcher_ok)
+        docs = normalize_spec_hooks(hooks, matcher_ok=_matcher_ok, matcher_dropped=dropped.append)
         named = with_stable_names([d for d in docs if d.get("trigger") not in unfired])
     names = iter(named)
-    for doc in docs:
+    matcher_drops = matcher_drops or MatcherDrops()
+    for position, doc in enumerate(docs):
+        matcher_drops.add_documents(dropped, position, len(out))
         trigger = doc.get("trigger")
         raw_action = doc.get("action")
         action: dict = raw_action if isinstance(raw_action, dict) else {}
@@ -822,6 +719,7 @@ def _from_documents(
             if cap_overflow is not None and len(out) >= _MAX_SPEC_HOOKS:
                 cap_overflow.append(index)
             out.append(dataclasses.replace(hook, spec_name=spec_name))
+    matcher_drops.add_documents(dropped, len(docs), len(out))
     return out
 
 
@@ -1016,10 +914,20 @@ def merge_user_hook_files(
     return base_hooks
 
 
+class _Converted(NamedTuple):
+    hooks: tuple[ScriptHook, ...]
+    unconfirmable: int
+    matcher_drops: MatcherDrops
+
+
 def _convert(agent_id: str, spec: dict[str, Any]) -> tuple[tuple[ScriptHook, ...], int]:
+    return _convert_with_drops(agent_id, spec)[:2]
+
+
+def _convert_with_drops(agent_id: str, spec: dict[str, Any]) -> _Converted:
     value = spec.get("hooks")
     if not value:
-        return (), 0
+        return _Converted((), 0, MatcherDrops())
     try:
         digest = hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
     except (TypeError, ValueError):
@@ -1029,10 +937,13 @@ def _convert(agent_id: str, spec: dict[str, Any]) -> tuple[tuple[ScriptHook, ...
         return _cache[key]
     unconfirmable: list[int] = []
     past_cap: list[str] = []
+    matcher_drops = MatcherDrops()
     if isinstance(value, dict):
-        hooks = _from_object_form(agent_id, value, past_cap)
+        hooks = _from_object_form(agent_id, value, past_cap, matcher_drops)
     elif isinstance(value, list):
-        hooks = _from_documents(agent_id, value, unconfirmable, past_cap=past_cap)
+        hooks = _from_documents(
+            agent_id, value, unconfirmable, past_cap=past_cap, matcher_drops=matcher_drops
+        )
     else:
         _reject(agent_id, "hooks", value, "hooks is neither an object nor an array", field="hooks")
         hooks = []
@@ -1047,7 +958,7 @@ def _convert(agent_id: str, spec: dict[str, Any]) -> tuple[tuple[ScriptHook, ...
             f"are not read ({', '.join(sorted(set(past_cap)))})",
             field="hooks",
         )
-    result = (tuple(hooks), len(unconfirmable))
+    result = _Converted(tuple(hooks), len(unconfirmable), matcher_drops)
     if digest:
         if len(_cache) >= _CACHE_MAX:
             _cache.clear()
