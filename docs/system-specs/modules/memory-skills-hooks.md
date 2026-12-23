@@ -9572,6 +9572,9 @@ A skill folder whose name is not valid UTF-8 reaches Python as a lone surrogate 
 SQLite cannot bind: `store_metadata` then rolls the whole write back and returns
 `False` (the listing marks every row it was storing in that call unindexed), and `sync` defers that row id so the
 caller reads the body directly; neither raises, and every other skill is listed and searched.
+A required (`always: true`) skill in such a folder is still injected: its heading shows the
+name with the surrogate escaped (`caf\udce9`), since the startup-capacity byte count cannot
+encode the raw key, while the raw key stays the lookup key.
 Metadata rows are keyed by path and a listing only adds them, so after a catalog
 build has stored and published its list, the metadata prune drops the rows (and
 their `skill_meta_term` rows) whose `SKILL.md` is missing. The build releases its

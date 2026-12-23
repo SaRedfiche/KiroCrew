@@ -166,6 +166,42 @@ class TestBodyIndex:
         assert isinstance(found, list)
         assert [row["key"] for row in found] == ["alpha"]
 
+    def test_context_pins_a_required_skill_whose_folder_name_is_a_surrogate(
+        self, tmp_path, monkeypatch, opened
+    ):
+        _skill(tmp_path / "skills", "alpha", description="nothing", body="alpha required body")
+        loader = _loader(tmp_path, opened=opened)
+        listed = loader.list_skills()
+        bad_key = "caf\udce9"
+        bad = {
+            **listed[0],
+            "key": bad_key,
+            "name": "cafe",
+            "path": f"/skills/{bad_key}/SKILL.md",
+            "always": True,
+        }
+        monkeypatch.setattr(loader, "scoped_skills", lambda *args, **kwargs: [*listed, bad])
+        real_read = loader.read_scoped_skill
+        monkeypatch.setattr(
+            loader,
+            "read_scoped_skill",
+            lambda key, **kwargs: (
+                "---\nname: cafe\n---\ncafe required body\n"
+                if key == bad_key
+                else real_read(key, **kwargs)
+            ),
+        )
+
+        context = _outcome(
+            lambda: loader.get_context(
+                budget=4000, only=None, project_dir=None, project_body_budget=4000
+            )
+        )
+
+        assert isinstance(context, str)
+        assert "### Skill: caf\\udce9\n\ncafe required body" in context
+        assert "**alpha**" in context
+
     def test_list_skills_survives_a_surrogate_path_row(self, tmp_path, monkeypatch, opened):
         _skill(tmp_path / "skills", "alpha", description="zirconium", body="procedure")
         loader = _loader(tmp_path, opened=opened)

@@ -354,7 +354,11 @@ def get_context(
                 "or their bodies and verify the file before retrying."
             )
         stripped = loader.strip_frontmatter(content)
-        rendered = f"### Skill: {s['key']}\n\n{stripped}"
+        # A folder name that is not valid UTF-8 is a lone surrogate the byte
+        # count below cannot encode; the heading shows it escaped, and the
+        # raw key stays the lookup key above.
+        heading = str(s["key"]).encode("utf-8", "backslashreplace").decode("utf-8")
+        rendered = f"### Skill: {heading}\n\n{stripped}"
         pinned_spent += len(rendered.encode("utf-8")) + 8
         if pinned_spent + 64 > sk.PINNED_SKILL_BODIES_CAP:
             raise sk.SkillContextCapacityError(
