@@ -37,6 +37,14 @@ from kiro_crew.testing.wait import wait_until
 pytestmark = pytest.mark.xdist_group("skill_search_index")
 
 
+def _outcome(call):
+    """What *call* returns, or the ValueError it raises, so an assert reads either."""
+    try:
+        return call()
+    except ValueError as exc:
+        return exc
+
+
 def _skill(root: Path, key: str, *, description: str = "nothing relevant here", body: str) -> Path:
     path = root / key / "SKILL.md"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -101,6 +109,79 @@ class TestBodyIndex:
         monkeypatch.setattr(loader._search_index, "store_metadata", lambda rows: False)
         monkeypatch.setattr(loader, "_body_matches", lambda *args: ({}, False))
         assert loader.search_skills("zirconium")[0]["key"] == "repair"
+
+    def test_surrogate_path_fails_the_write_cleanly(self, tmp_path, opened):
+        """A folder name that is not valid UTF-8 reaches Python as a lone surrogate.
+
+        sqlite3 raises ``UnicodeEncodeError`` binding it, which is a ValueError;
+        the write must report ``False`` and leave the index usable, not raise.
+        """
+        index = opened(SkillSearchIndex(tmp_path / "index.sqlite3"))
+        bad = "/skills/caf\udce9/SKILL.md"
+        good = str(tmp_path / "good" / "SKILL.md")
+        meta = {"name": "n", "description": "d"}
+
+        outcome = _outcome(lambda: index.store_metadata([(good, "fp", meta), (bad, "fp", meta)]))
+
+        assert outcome is False
+        assert index.metadata_snapshot() == {}
+        assert index.store_metadata([(good, "fp", meta)]) is True
+        assert set(index.metadata_snapshot()) == {good}
+
+    def test_sync_defers_a_surrogate_row_id_and_indexes_the_rest(self, tmp_path, opened):
+        path = tmp_path / "SKILL.md"
+        path.write_text("alpha term", encoding="utf-8")
+        fingerprint = body_fingerprint(path)
+        assert fingerprint is not None
+        index = opened(SkillSearchIndex(tmp_path / "index.sqlite3"))
+        bad = "/skills/caf\udce9/SKILL.md"
+
+        outcome = _outcome(
+            lambda: index.sync(
+                [(bad, bad, "fp"), ("k", str(path), fingerprint)], live_keys=[bad, "k"]
+            )
+        )
+
+        assert not isinstance(outcome, ValueError)
+        assert outcome.deferred == frozenset({bad})
+        assert outcome.pending == frozenset()
+        assert index.body_hits(["k"], ["alpha"]) == {"k": 1}
+
+    def test_search_survives_a_surrogate_path_row(self, tmp_path, monkeypatch, opened):
+        _skill(tmp_path / "skills", "alpha", description="nothing", body="zirconium procedure")
+        loader = _loader(tmp_path, opened=opened)
+        listed = loader.list_skills()
+        bad_path = "/skills/caf\udce9/SKILL.md"
+        bad = {
+            **listed[0],
+            "key": "caf\udce9",
+            "name": "cafe",
+            "path": bad_path,
+            "fingerprint": "fp",
+        }
+        monkeypatch.setattr(loader, "list_skills", lambda *args, **kwargs: [*listed, bad])
+
+        found = _outcome(lambda: loader.search_skills("zirconium"))
+
+        assert isinstance(found, list)
+        assert [row["key"] for row in found] == ["alpha"]
+
+    def test_list_skills_survives_a_surrogate_path_row(self, tmp_path, monkeypatch, opened):
+        _skill(tmp_path / "skills", "alpha", description="zirconium", body="procedure")
+        loader = _loader(tmp_path, opened=opened)
+        real = loader._search_index.store_metadata
+        bad = "/skills/caf\udce9/SKILL.md"
+        monkeypatch.setattr(
+            loader._search_index,
+            "store_metadata",
+            lambda rows: real([(bad, "fp", {"name": "bad"}), *rows]),
+        )
+
+        rows = _outcome(loader.list_skills)
+
+        assert isinstance(rows, list)
+        assert [row["key"] for row in rows] == ["alpha"]
+        assert rows[0]["metadata_indexed"] is False
 
     def test_external_mapping_body_fallback_without_index(self, tmp_path, opened):
         path = _skill(tmp_path / "external", "repair", body="zirconium procedure")
