@@ -202,6 +202,29 @@ class TestBodyIndex:
         assert "### Skill: caf\\udce9\n\ncafe required body" in context
         assert "**alpha**" in context
 
+    def test_external_mapping_survives_a_surrogate_named_folder(
+        self, tmp_path, monkeypatch, opened
+    ):
+        import kiro_crew.skills as skills_module
+
+        valid = _skill(tmp_path / "external", "valid", description="nothing", body="zirconium")
+        bad_path = Path(str(tmp_path / "external" / "caf\udce9" / "SKILL.md"))
+        real_walk = skills_module._iter_skill_files
+
+        def walk_with_bad_folder(*args, **kwargs):
+            yield from real_walk(*args, **kwargs)
+            if "exclude_roots" in kwargs:  # the mapping walk, not the catalog walks
+                yield "cafe", bad_path
+
+        monkeypatch.setattr(skills_module, "_iter_skill_files", walk_with_bad_folder)
+        loader = _loader(tmp_path, opened=opened)
+        pattern = str(tmp_path / "external" / "*" / "SKILL.md")
+
+        rows = _outcome(lambda: loader.scoped_skills(only=[pattern]))
+
+        assert isinstance(rows, list)
+        assert [Path(row["path"]) for row in rows if row["path"] == str(valid)] == [valid]
+
     def test_list_skills_survives_a_surrogate_path_row(self, tmp_path, monkeypatch, opened):
         _skill(tmp_path / "skills", "alpha", description="zirconium", body="procedure")
         loader = _loader(tmp_path, opened=opened)

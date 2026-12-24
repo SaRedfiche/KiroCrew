@@ -9574,7 +9574,9 @@ SQLite cannot bind: `store_metadata` then rolls the whole write back and returns
 caller reads the body directly; neither raises, and every other skill is listed and searched.
 A required (`always: true`) skill in such a folder is still injected: its heading shows the
 name with the surrogate escaped (`caf\udce9`), since the startup-capacity byte count cannot
-encode the raw key, while the raw key stays the lookup key.
+encode the raw key, while the raw key stays the lookup key. An external mapping hashes such a path with
+`surrogatepass` for its `mapped/<digest>/` key, so one bad folder does not abort the
+mapping's other skills.
 Metadata rows are keyed by path and a listing only adds them, so after a catalog
 build has stored and published its list, the metadata prune drops the rows (and
 their `skill_meta_term` rows) whose `SKILL.md` is missing. The build releases its
