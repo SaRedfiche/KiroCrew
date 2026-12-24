@@ -37,6 +37,14 @@ from kiro_crew.testing.wait import wait_until
 pytestmark = pytest.mark.xdist_group("skill_search_index")
 
 
+def _encodable(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _outcome(call):
     """What *call* returns, or the ValueError it raises, so an assert reads either."""
     try:
@@ -224,6 +232,123 @@ class TestBodyIndex:
 
         assert isinstance(rows, list)
         assert [Path(row["path"]) for row in rows if row["path"] == str(valid)] == [valid]
+
+    def test_sync_defers_a_row_whose_fingerprint_is_a_surrogate(self, tmp_path, opened):
+        """A symlinked mapping root whose target is not UTF-8 ends the fingerprint with it."""
+        path = tmp_path / "SKILL.md"
+        path.write_text("alpha term", encoding="utf-8")
+        fingerprint = body_fingerprint(path)
+        assert fingerprint is not None
+        index = opened(SkillSearchIndex(tmp_path / "index.sqlite3"))
+        unbindable = f"{fingerprint}:/root/caf\udce9"
+
+        outcome = _outcome(
+            lambda: index.sync(
+                [("odd", str(path), unbindable), ("k", str(path), fingerprint)],
+                live_keys=["odd", "k"],
+            )
+        )
+
+        assert not isinstance(outcome, ValueError)
+        assert outcome.deferred == frozenset({"odd"})
+        assert index.body_hits(["k"], ["alpha"]) == {"k": 1}
+
+    @pytest.mark.parametrize("budget", [4000, None], ids=["budgeted", "legacy"])
+    def test_context_text_for_a_surrogate_key_can_be_encoded(
+        self, tmp_path, monkeypatch, opened, budget
+    ):
+        _skill(tmp_path / "skills", "alpha", description="nothing", body="alpha body")
+        loader = _loader(tmp_path, opened=opened)
+        listed = loader.list_skills()
+        bad_key = "caf\udce9"
+        bad = {
+            **listed[0],
+            "key": bad_key,
+            "name": bad_key,
+            "path": f"/skills/{bad_key}/SKILL.md",
+        }
+        monkeypatch.setattr(loader, "scoped_skills", lambda *args, **kwargs: [*listed, bad])
+
+        context = _outcome(
+            lambda: loader.get_context(
+                budget=budget, only=None, project_dir=None, project_body_budget=4000
+            )
+        )
+
+        assert isinstance(context, str)
+        assert _encodable(context)
+        assert "caf\\udce9" in context
+
+    def test_discovery_pointer_names_a_surrogate_key_escaped(self, tmp_path, monkeypatch, opened):
+        _skill(tmp_path / "skills", "alpha", description="nothing", body="alpha body")
+        loader = _loader(tmp_path, opened=opened)
+        listed = loader.list_skills()
+        bad = {**listed[0], "key": "caf\udce9", "name": "cafe", "path": "/skills/x/SKILL.md"}
+        monkeypatch.setattr(loader, "scoped_skills", lambda *args, **kwargs: [*listed, bad])
+
+        context = _outcome(
+            lambda: loader.get_context(
+                budget=4000,
+                only=None,
+                project_dir=None,
+                project_body_budget=4000,
+                discovery_only=True,
+                required_parts_out=[],
+            )
+        )
+
+        assert isinstance(context, str)
+        assert "- caf\\udce9: " in context
+        assert _encodable(context)
+
+    def test_a_surrogate_named_skill_without_a_description_lists_an_escaped_one(
+        self, tmp_path, monkeypatch, opened
+    ):
+        import kiro_crew.skills as skills_module
+
+        path = tmp_path / "skills" / "plain" / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("---\nname: plain\n---\nbody\n", encoding="utf-8")
+        real_walk = skills_module._iter_skill_files
+
+        def walk_renamed(*args, **kwargs):
+            for _name, found in real_walk(*args, **kwargs):
+                yield "caf\udce9", found
+
+        monkeypatch.setattr(skills_module, "_iter_skill_files", walk_renamed)
+        loader = _loader(tmp_path, opened=opened)
+
+        rows = _outcome(loader.list_skills)
+
+        assert isinstance(rows, list)
+        assert [row["description"] for row in rows] == ["caf\\udce9"]
+
+    def test_trigger_pointer_names_a_surrogate_skill_escaped(self, tmp_path, monkeypatch, opened):
+        loader = _loader(tmp_path, opened=opened)
+        bad_key = "caf\udce9"
+        bad_file = Path(f"/skills/{bad_key}/SKILL.md")
+        monkeypatch.setattr(
+            loader, "_resolve_path_and_root", lambda name, project: (bad_file, None)
+        )
+        monkeypatch.setattr(loader, "_readable_frontmatter", lambda *args, **kwargs: {})
+
+        hint = _outcome(lambda: loader.trigger_hint([bad_key], None))
+
+        assert isinstance(hint, str)
+        assert _encodable(hint)
+        assert "`/skills/caf\\udce9/SKILL.md`" in hint
+
+    def test_unreadable_skill_warning_holds_no_raw_surrogate(self, caplog):
+        from kiro_crew.skill_runtime import listing
+
+        listing._warn_unreadable_skill.cache_clear()
+        path = "/skills/caf\udce9/SKILL.md"
+        with caplog.at_level("WARNING", logger="kiro_crew.skills"):
+            listing._warn_unreadable_skill(path, "", f"could not stat: [Errno 2] {path!s}")
+
+        assert caplog.messages
+        assert all(_encodable(message) for message in caplog.messages)
+        assert "caf\\udce9" in caplog.messages[0]
 
     def test_list_skills_survives_a_surrogate_path_row(self, tmp_path, monkeypatch, opened):
         _skill(tmp_path / "skills", "alpha", description="zirconium", body="procedure")

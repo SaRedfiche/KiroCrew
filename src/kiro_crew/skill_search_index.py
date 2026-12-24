@@ -964,9 +964,10 @@ class SkillSearchIndex:
             for key, path, fingerprint in rows:
                 if stored.get(key) == fingerprint:
                     continue
-                if not _binds(key):
-                    # A row id that is not valid UTF-8 (a folder named with
-                    # other bytes) cannot be stored; the caller reads it directly.
+                if not (_binds(key) and _binds(fingerprint)):
+                    # A row id or fingerprint that is not valid UTF-8 (a folder
+                    # named with other bytes, or a symlinked mapping root whose
+                    # target is) cannot be stored; the caller reads it directly.
                     deferred.add(key)
                     continue
                 if deadline is not None and time.monotonic() >= deadline:
